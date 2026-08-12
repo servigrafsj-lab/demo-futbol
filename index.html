@@ -413,7 +413,8 @@ body.no3d #anchor-penal{display:none}
 /* ════════════════════════
    GALERÍA
 ════════════════════════ */
-#anchor-galeria{width:100%;height:min(46vh,330px);touch-action:none;cursor:grab}
+/* pan-y: el dedo hacia arriba/abajo scrolea la página; el horizontal lo tomamos nosotros */
+#anchor-galeria{width:100%;height:min(46vh,330px);touch-action:pan-y;cursor:grab}
 #anchor-galeria:active{cursor:grabbing}
 .gal-dots{display:flex;gap:7px;justify-content:center;margin:.9rem 0 .5rem}
 .gal-dots i{width:8px;height:8px;border-radius:50%;background:rgba(255,255,255,.25);display:block;transition:background .3s,transform .3s}
@@ -904,9 +905,35 @@ const easeIO  = t => t<.5 ? 4*t*t*t : 1-Math.pow(-2*t+2,3)/2;
 const seg = (t,a,b) => clamp((t-a)/(b-a),0,1);
 const REDUCED = matchMedia('(prefers-reduced-motion: reduce)').matches;
 
+/* un toque de verdad: se dispara recién al levantar el dedo y sólo si no hubo
+   arrastre. Así, scrolear por encima de un minijuego no lo activa. */
+function alTocar(el, fn, tol){
+  const TOL = tol || 12;
+  let id = null, x0 = 0, y0 = 0, t0 = 0, sirve = false;
+  const soltar = () => { id = null; sirve = false; };
+  el.addEventListener('pointerdown', e=>{
+    if (id !== null) return;
+    id = e.pointerId; x0 = e.clientX; y0 = e.clientY;
+    t0 = performance.now(); sirve = true;
+  });
+  el.addEventListener('pointermove', e=>{
+    if (e.pointerId !== id || !sirve) return;
+    if (Math.hypot(e.clientX-x0, e.clientY-y0) > TOL) sirve = false;
+  }, {passive:true});
+  el.addEventListener('pointercancel', e=>{ if (e.pointerId === id) soltar(); });
+  el.addEventListener('pointerleave',  e=>{ if (e.pointerId === id) soltar(); });
+  el.addEventListener('pointerup', e=>{
+    if (e.pointerId !== id) return;
+    const ok = sirve && performance.now() - t0 < 700;
+    soltar();
+    if (ok) fn(e, el);
+  });
+}
+
 /* efectos que completa el motor 3D; sin 3D quedan en versión simple */
 const FX = {
   patear(){}, jueguitoTap(){}, abrirCopa(){}, tarjeta(){},
+  jueguitoEnPelota(){ return true; },      // sin 3D no hay pelota que apuntar
   confeti(x,y,n){ papelitos(x,y,Math.min(n,26)); }
 };
 
@@ -1283,8 +1310,8 @@ function resolverPenal(fueGol){
     $('#penal-hint').textContent = '¡La atajó! Probá de nuevo 👆';
   }
 }
-$('#anchor-penal').addEventListener('pointerdown', e=>{
-  const r = e.currentTarget.getBoundingClientRect();
+alTocar($('#anchor-penal'), (e,el)=>{
+  const r = el.getBoundingClientRect();
   tirarPenal((e.clientX - r.left)/r.width*2 - 1, (e.clientY - r.top)/r.height*2 - 1);
 });
 
@@ -1312,7 +1339,10 @@ function jueguitoCayo(){
   jueg.cuenta = 0;
   $('#jueg-cuenta').textContent = '0';
 }
-$('#anchor-jueguito').addEventListener('pointerdown', ()=>FX.jueguitoTap());
+/* sólo cuenta si le pegás a la pelota, no en cualquier parte del recuadro */
+alTocar($('#anchor-jueguito'), e=>{
+  if (FX.jueguitoEnPelota(e.clientX, e.clientY)) FX.jueguitoTap();
+});
 
 
 /* ══════════════════════════════════════════════════════════════
@@ -1525,7 +1555,7 @@ function modoSimple(){
     arqX += dir*22; if (Math.abs(arqX) > 60) dir *= -1;
     arq.style.transform = 'translateX('+arqX+'px)';
   }, 260);
-  caja.addEventListener('pointerdown', e=>{
+  alTocar(caja, e=>{
     if (!penal.listo || penal.ganado) return;
     const r = caja.getBoundingClientRect();
     const nx = (e.clientX - r.left)/r.width*2 - 1;
@@ -1613,11 +1643,19 @@ function arrancar3D(){
   const geoPelota = new T.SphereGeometry(1, 18, 12);
   const matPelota = M(TX.pelota);
   const flotantes = [];
-  for (let i=0;i<[7,12,18][Q];i++){
+  const ALTO_BG = 22;                         // franja donde viven las pelotas
+  for (let i=0;i<[11,16,22][Q];i++){
     const m = new T.Mesh(geoPelota, matPelota);
-    m.position.set(rand(-19,19), rand(-30,30), rand(-28,2));
-    m.scale.setScalar(rand(.35,1.1));
-    m.userData = {vy:rand(.3,.9), rx:rand(-.5,.5), ry:rand(-.6,.6)};
+    const z = rand(-24,-3);
+    m.position.set(rand(-17,17), rand(-ALTO_BG,ALTO_BG), z);
+    m.scale.setScalar(rand(.35,1.0));
+    const cerca = (z+24)/22;                  // 0 = al fondo · 1 = cerca de la cámara
+    m.userData = {
+      // las de adelante suben más rápido: da sensación de profundidad
+      vy: rand(1.4,2.6)*(.55 + cerca*1.15),
+      rx: rand(-1.1,1.1), ry: rand(-1.5,1.5),
+      x0: m.position.x, amp: rand(.7,2.4), fase: rand(0,6.3), vel: rand(.25,.6)
+    };
     bgScene.add(m); flotantes.push(m);
   }
   const N_POLVO = [220, 420, 700][Q];
@@ -1907,6 +1945,20 @@ function arrancar3D(){
     jg.vx += rand(-.6,.6); jg.vx = clamp(jg.vx, -1.4, 1.4);
     jueguitoSubio();
   };
+  /* ¿el dedo cayó sobre la pelota? Proyectamos su centro a píxeles de pantalla
+     y comparamos contra su radio (con un margen para dedos de nene) */
+  const RADIO_J = .5, _proy = new T.Vector3();
+  FX.jueguitoEnPelota = (px, py) => {
+    const r = elJueg.getBoundingClientRect();
+    if (r.width < 2 || r.height < 2) return false;
+    _proy.copy(pelotaJ.position).project(camJueg);
+    const cx = r.left + (_proy.x*.5 + .5)*r.width;
+    const cy = r.top  + (.5 - _proy.y*.5)*r.height;
+    const dist = camJueg.position.distanceTo(pelotaJ.position);
+    const medioAlto = dist*Math.tan(camJueg.fov*Math.PI/360);   // en unidades
+    const radioPx = RADIO_J/medioAlto*(r.height/2);
+    return Math.hypot(px-cx, py-cy) < radioPx*1.35 + 12;
+  };
 
   /* ─────────────────────────────
      ÁLBUM DE FIGURITAS
@@ -1940,7 +1992,7 @@ function arrancar3D(){
     galGrupo.add(nodo);
   });
 
-  const gal = {rot:0, destino:0, arrastrando:false, x0:0, rot0:0, tUlt:performance.now(), movio:0, t0:0};
+  const gal = {rot:0, destino:0, arrastrando:false, x0:0, y0:0, rot0:0, tUlt:performance.now(), movio:0, t0:0, eje:0};
   const dots = $$('#gal-dots i');
   function actualizarDots(){
     const idx = ((Math.round(-gal.rot/PASO) % NF) + NF) % NF;
@@ -1948,14 +2000,21 @@ function arrancar3D(){
   }
   actualizarDots();
   elGal.addEventListener('pointerdown', e=>{
-    gal.arrastrando = true; gal.x0 = e.clientX; gal.rot0 = gal.rot;
+    gal.arrastrando = true; gal.eje = 0;
+    gal.x0 = e.clientX; gal.y0 = e.clientY; gal.rot0 = gal.rot;
     gal.movio = 0; gal.t0 = performance.now();
-    elGal.setPointerCapture && elGal.setPointerCapture(e.pointerId);
   });
   elGal.addEventListener('pointermove', e=>{
     if (!gal.arrastrando) return;
-    const d = e.clientX - gal.x0;
-    gal.movio = Math.max(gal.movio, Math.abs(d));
+    const d = e.clientX - gal.x0, dy = e.clientY - gal.y0;
+    gal.movio = Math.max(gal.movio, Math.hypot(d,dy));
+    if (!gal.eje){
+      // hasta no saber para dónde va el dedo, no tocamos nada
+      if (Math.abs(d) < 8 && Math.abs(dy) < 8) return;
+      if (Math.abs(dy) > Math.abs(d)){ gal.eje = -1; soltarGal(); return; }  // scroll: lo dejamos pasar
+      gal.eje = 1;
+      try { elGal.setPointerCapture(e.pointerId); } catch(_){}
+    }
     gal.rot = gal.rot0 + d*.006; gal.destino = gal.rot;
   });
   function soltarGal(){
@@ -1965,7 +2024,7 @@ function arrancar3D(){
     gal.tUlt = performance.now();
   }
   elGal.addEventListener('pointerup', e=>{
-    const rapido = performance.now()-gal.t0 < 400, quieto = gal.movio < 9;
+    const rapido = performance.now()-gal.t0 < 400, quieto = gal.movio < 9 && gal.eje !== -1;
     soltarGal();
     if (rapido && quieto){
       const idx = ((Math.round(-gal.rot/PASO) % NF) + NF) % NF;
@@ -2130,11 +2189,17 @@ function arrancar3D(){
     bgCam.rotation.y = -puntero.sx*.05;
     bgCam.rotation.x =  puntero.sy*.03;
     flotantes.forEach(m=>{
-      m.position.y += m.userData.vy*dt;
-      if (m.position.y > bgCam.position.y + 32) m.position.y = bgCam.position.y - 32;
-      m.rotation.x += m.userData.rx*dt; m.rotation.y += m.userData.ry*dt;
+      const u = m.userData;
+      m.position.y += u.vy*dt;
+      if (m.position.y > bgCam.position.y + ALTO_BG){
+        m.position.y = bgCam.position.y - ALTO_BG;
+        u.x0 = rand(-17,17);                    // que no repita siempre la misma columna
+      }
+      m.position.x = u.x0 + Math.sin(t*u.vel + u.fase)*u.amp;   // vaivén suave
+      m.rotation.x += u.rx*dt; m.rotation.y += u.ry*dt;
     });
-    polvo.rotation.y = t*.02;
+    polvo.rotation.y = t*.06;
+    polvo.position.y = Math.sin(t*.17)*1.8;
     bgR.render(bgScene, bgCam);
 
     /* ── DELANTE ── */
